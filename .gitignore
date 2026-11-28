@@ -3,5 +3,6 @@ __pycache__/
 .venv/
 *.mp3
 *.wav
-*.json
+# Session logs from --log-json (e.g. --log-json logs/session.json)
+logs/
 .DS_Store

@@ -56,12 +56,23 @@ Marked as a question when one of these is true:
 - starts with a question word like `wer`, `wie`, `was`, `wann`, `wo`, `warum`, `could`, `can`, `what`, `how`
 - contains a clear request-for-information pattern such as `weißt du`, `kannst du sagen`, `can you tell`
 
+Information-seeking patterns and leading question words (`wie`, `was`, `why`, ...) win over request cues, so `Alex, can you tell me why the build failed, please?` is a question.
+
 ### Task
 
 Marked as a task when:
 
-- user's name appears and an imperative/request pattern appears
-- or there is a strong action phrase like `bitte`, `kannst du`, `schick`, `prüf`, `mach`, `kümmere dich`
+- a clause starts with an imperative (`schick`, `prüf`, `mach`, `kümmere dich`, ...) or a request (`kannst du`, `can you`, ...)
+- politeness (`bitte`, `please`), `!` and an explicit addressee add confidence
+
+Whether a task counts as **mine** is decided separately (`directed_to_me`):
+
+- a leading addressee (`Alex, ...`) decides: one of `--names` means me, any other name (`Nico, ...`) means someone else
+- a trailing vocative (`..., Alex?`) also means me
+- with no explicit addressee, second-person phrasing (`du`, `dir`, `you`) counts as me
+- merely talking *about* a name (`Alex hat das gestern geschickt`) does not
+
+Name hints match whole words only (`team` does not match `steam`, `alex` not `Alexander`).
 
 ### Context vs irrelevant
 
@@ -88,7 +99,9 @@ Fallback stdin commands while live mode runs:
 - `/task`
 - `/ask <prompt>`
 - `/inject <text>`
-- `/quit`
+- `/quit` (or Ctrl+D)
+
+`--log-json logs/session.json` writes the session log on exit (`logs/` is git-ignored).
 
 Global hotkeys work only when a desktop input session exists:
 
@@ -115,6 +128,16 @@ Open:
 http://127.0.0.1:8877/
 ```
 
+The dashboard has no authentication, so it only binds to loopback and rejects non-local `Host` headers. For remote access use an SSH tunnel: `ssh -L 8877:127.0.0.1:8877 <host>`.
+
+### Tests
+
+```bash
+python3 -m pytest -q tests
+```
+
+Whisper and audio are stubbed in the tests, so no model download or microphone is needed.
+
 ## Verified results in this environment
 
 The host is headless and has **no default microphone device**, so full live capture could not be exercised here.
@@ -130,7 +153,7 @@ What was verified:
 
 Verified examples:
 
-- `Nico, kannst du das morgen an den Kunden schicken?` → `task`
+- `Nico, kannst du das morgen an den Kunden schicken?` → `task` (with the default names `alex team` it is for Nico, not for me; pass `--names nico` to make it yours)
 - `Was meintest du mit dem Angebot?` → `question`
 - `Das ist ein Problem mit der Champions League.` → `context`
 

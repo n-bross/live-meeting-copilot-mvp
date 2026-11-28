@@ -12,29 +12,58 @@ QUESTION_WORDS = {
 
 NAME_HINTS_DEFAULT = ["alex", "team"]
 
-TASK_PATTERNS = [
-    r"\bbitte\b",
-    r"\bkannst du\b",
-    r"\bkönntest du\b",
-    r"\bcan you\b",
-    r"\bcould you\b",
+# Imperative verbs: a command on its own (no addressee needed).
+IMPERATIVE_PATTERNS = [
     r"\bschick\b",
     r"\bsende\b",
     r"\bprüf\b",
+    r"\bpruef\b",
     r"\bcheck\b",
     r"\bmach\b",
     r"\bkümmere dich\b",
+    r"\bkuemmere dich\b",
     r"\bfollow[- ]?up\b",
     r"\bübernimm\b",
+    r"\buebernimm\b",
 ]
 
+# Polite requests ("can you ...") that ask someone to do something.
+REQUEST_PATTERNS = [
+    r"\bkannst du\b",
+    r"\bkönntest du\b",
+    r"\bkoenntest du\b",
+    r"\bcan you\b",
+    r"\bcould you\b",
+]
+
+POLITENESS_PATTERNS = [
+    r"\bbitte\b",
+    r"\bplease\b",
+]
+
+# Clear requests for information; these win over request/politeness cues.
 QUESTION_PATTERNS = [
     r"\bweißt du\b",
-    r"\bkannst du sagen\b",
+    r"\bweisst du\b",
+    r"\bkannst du (mir )?sagen\b",
+    r"\bkannst du (mir )?erklären\b",
     r"\bcan you tell\b",
+    r"\bcould you tell\b",
+    r"\bcan you explain\b",
     r"\bdo you know\b",
     r"\bwas meinst du\b",
 ]
+
+SECOND_PERSON_WORDS = ["du", "dir", "dich", "dein", "deine", "you", "your"]
+
+# Words that can open a sentence followed by a comma without being an addressee.
+NON_ADDRESSEE_OPENERS = {
+    "ok", "okay", "ja", "nein", "also", "so", "gut", "hey", "hi", "hallo",
+    "yes", "no", "well", "right", "und", "aber", "naja", "genau", "übrigens",
+    "uebrigens", "ehrlich", "apropos", "moment", "sorry", "danke", "bitte",
+    "super", "perfekt", "klar", "stimmt", "schau", "hör", "hoer", "look",
+    "listen", "thanks", "sure", "alright", "anyway", "jedenfalls", "egal",
+}
 
 IRRELEVANT_PATTERNS = [
     r"^hm+$",
@@ -112,30 +141,78 @@ class LiveCopilotState:
         return f"CUSTOM_SEARCH_PROMPT: {prompt}\nRECENT_CONTEXT: {joined}"
 
 
+def normalize_names(names: List[str]) -> List[str]:
+    return [n for n in (normalize(name) for name in names) if n]
+
+
+def _name_regex(name: str) -> str:
+    return rf"(?<!\w){re.escape(name)}(?!\w)"
+
+
+def _leading_addressee(text: str) -> Optional[str]:
+    """Return the vocative at the start ("Nico, ..."), or None if there is none."""
+    m = re.match(r"^\s*([^\W\d_][\w'-]*(?: [^\W\d_][\w'-]*)?)\s*,", text)
+    if not m:
+        return None
+    word = m.group(1)
+    if normalize(word) in NON_ADDRESSEE_OPENERS:
+        return None
+    return word
+
+
+def _strip_leading_addressee(norm: str, addressee: Optional[str]) -> str:
+    if addressee is None:
+        return norm
+    return norm.split(",", 1)[1].strip()
+
+
+def resolve_directed_to_me(text: str, norm: str, names: List[str]) -> bool:
+    """Decide whether the utterance addresses me, not merely mentions me."""
+    addressee = _leading_addressee(text)
+    if addressee is not None:
+        if normalize(addressee) in names:
+            return True
+        # Explicitly addressed to someone else. Lower-case openers are too
+        # ambiguous to count as a name, so they fall through.
+        if addressee[0].isupper():
+            return False
+
+    for name in names:
+        # Vocative later in the sentence: "kannst du das machen, Alex?"
+        if re.search(rf",\s*{re.escape(name)}\s*(?:[,.!?]|$)", norm):
+            return True
+
+    # Without an explicit addressee, second-person phrasing is the best signal.
+    return any(re.search(rf"\b{word}\b", norm) for word in SECOND_PERSON_WORDS)
+
+
 def classify_utterance(text: str, my_names: List[str]) -> Classification:
-    raw = text.strip()
     norm = normalize(text)
-
-    mentions_me = any(name in norm for name in my_names)
-    directed_to_me = mentions_me
-
     if not norm:
         return Classification("irrelevant", 0.0, False, False, "empty")
+
+    names = normalize_names(my_names)
+    mentions_me = any(re.search(_name_regex(name), norm) for name in names)
 
     if any(re.match(pattern, norm) for pattern in IRRELEVANT_PATTERNS):
         return Classification("irrelevant", 0.95, False, mentions_me, "short backchannel")
 
-    question_score, question_reason = detect_question(norm)
-    task_score, task_reason, directed_to_me = detect_task(norm, mentions_me)
+    addressee = _leading_addressee(text)
+    body = _strip_leading_addressee(norm, addressee)
+    directed_to_me = resolve_directed_to_me(text, norm, names)
 
-    if task_score >= 0.75 and mentions_me:
-        return Classification("task", task_score, directed_to_me, mentions_me, task_reason)
+    question_score, question_reason, info_seeking = detect_question(body)
+    task_score, task_reason = detect_task(body, addressed=addressee is not None)
 
-    if question_score >= 0.75 and question_score >= task_score:
+    # Clear information-seeking questions beat generic request/politeness cues.
+    if info_seeking:
         return Classification("question", question_score, directed_to_me, mentions_me, question_reason)
 
     if task_score >= 0.75:
         return Classification("task", task_score, directed_to_me, mentions_me, task_reason)
+
+    if question_score >= 0.75:
+        return Classification("question", question_score, directed_to_me, mentions_me, question_reason)
 
     if len(norm.split()) <= 3:
         return Classification("irrelevant", 0.6, directed_to_me, mentions_me, "too short and non-actionable")
@@ -143,52 +220,66 @@ def classify_utterance(text: str, my_names: List[str]) -> Classification:
     return Classification("context", 0.65, directed_to_me, mentions_me, "stored as conversational context")
 
 
-def detect_question(norm: str) -> Tuple[float, str]:
-    if norm.endswith("?"):
-        return 0.95, "question mark"
-
-    first = norm.split()[0]
-    if first in QUESTION_WORDS:
-        return 0.82, f"starts with question word '{first}'"
-
+def detect_question(norm: str) -> Tuple[float, str, bool]:
+    """Return (score, reason, info_seeking). ``norm`` has any leading addressee removed."""
     for pattern in QUESTION_PATTERNS:
         if re.search(pattern, norm):
-            return 0.8, f"matched question pattern '{pattern}'"
+            return 0.9, f"matched question pattern '{pattern}'", True
 
-    return 0.0, "no question signal"
+    first = re.sub(r"\W+$", "", norm.split()[0]) if norm else ""
+    wh_word = first in QUESTION_WORDS and first not in {"can", "could", "would", "do", "does", "did", "is", "are"}
+    if wh_word:
+        return 0.9, f"starts with question word '{first}'", True
+
+    if norm.endswith("?"):
+        return 0.85, "question mark", False
+
+    if first in QUESTION_WORDS:
+        return 0.8, f"starts with question word '{first}'", False
+
+    return 0.0, "no question signal", False
 
 
-def detect_task(norm: str, mentions_me: bool) -> Tuple[float, str, bool]:
+def detect_task(norm: str, addressed: bool = False) -> Tuple[float, str]:
+    """Score a request/command independently of who it is addressed to.
+
+    ``norm`` has any leading addressee removed; ``addressed`` says whether one was present.
+    """
     score = 0.0
     reasons = []
-    directed_to_me = mentions_me
+    # "Bitte schick ..." still starts with the imperative.
+    lead = re.match(r"^(?:(?:bitte|please)\b[\s,]*)?", norm).end()
 
-    if mentions_me:
-        score += 0.35
-        reasons.append("mentions my name")
-
-    matched_patterns = 0
-    for pattern in TASK_PATTERNS:
-        if re.search(pattern, norm):
-            score += 0.25 if matched_patterns == 0 else 0.15
-            matched_patterns += 1
-            reasons.append(f"matched task pattern '{pattern}'")
-            if matched_patterns >= 2:
-                break
-
-    if norm.endswith("!"):
-        score += 0.1
-        reasons.append("exclamation emphasis")
-
-    if any(re.search(rf"\b{word}\b", norm) for word in ["du", "dir", "dein", "deine"]):
-        score += 0.15
-        directed_to_me = True
-        reasons.append("second-person phrasing")
+    for kind, patterns, weight in (
+        ("imperative", IMPERATIVE_PATTERNS, 0.6),
+        ("request", REQUEST_PATTERNS, 0.6),
+    ):
+        for pattern in patterns:
+            m = re.search(pattern, norm)
+            if not m:
+                continue
+            bonus = weight if score == 0 else 0.15
+            if m.start() == lead:
+                bonus += 0.15
+                reasons.append(f"starts with {kind} '{pattern}'")
+            else:
+                reasons.append(f"matched {kind} pattern '{pattern}'")
+            score += bonus
+            break
 
     if score > 0:
-        return min(score, 0.95), ", ".join(reasons), directed_to_me
+        if any(re.search(p, norm) for p in POLITENESS_PATTERNS):
+            score += 0.1
+            reasons.append("politeness marker")
+        if norm.endswith("!"):
+            score += 0.1
+            reasons.append("exclamation emphasis")
+        if addressed:
+            score += 0.1
+            reasons.append("explicit addressee")
+        return min(score, 0.95), ", ".join(reasons)
 
-    return 0.0, "no task signal", directed_to_me
+    return 0.0, "no task signal"
 
 
 def demo() -> None:
@@ -200,6 +291,7 @@ def demo() -> None:
         Utterance("Mila", "hm"),
         Utterance("Sarah", "Leon, prüf bitte noch den Vertrag und mach ein Follow-up."),
         Utterance("Tom", "Was meintest du mit dem Angebot?"),
+        Utterance("Sarah", "Alex, schick mir bitte bis Freitag das Angebot."),
     ]
 
     for item in samples:

@@ -1,16 +1,23 @@
 from __future__ import annotations
 
 import importlib.util
-import json
+import ipaddress
+import os
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List
 
 from fastapi import FastAPI, File, Form, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-PHASE2_PATH = Path(__file__).with_name("phase2_live_copilot.py")
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))  # phase2 imports live_copilot from this folder
+
+PHASE2_PATH = HERE / "phase2_live_copilot.py"
 spec = importlib.util.spec_from_file_location("phase2_live_copilot", PHASE2_PATH)
 module = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
@@ -19,20 +26,20 @@ spec.loader.exec_module(module)
 
 LiveMeetingCopilot = module.LiveMeetingCopilot
 
+# The dashboard has no authentication, so it is local-only: bind to loopback
+# (enforced in __main__) and reject requests whose Host header is not local,
+# which also blocks DNS-rebinding attacks from web pages in the browser.
+LOCAL_HOSTS = ["127.0.0.1", "localhost", "::1", "[::1]"]
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+UPLOAD_CHUNK_BYTES = 1024 * 1024
+
 app = FastAPI(title="Live Meeting Copilot Dashboard")
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
 copilot = LiveMeetingCopilot(my_names=["alex", "team"], model_name="small", language="de")
 
 
 def state_payload() -> Dict[str, Any]:
-    last_question = copilot.state.answer_last_question()
-    last_task = copilot.state.show_last_task_for_me()
-    recent = copilot.log[-12:]
-    return {
-        "last_question": last_question,
-        "last_task": last_task,
-        "recent": recent,
-        "count": len(copilot.log),
-    }
+    return copilot.snapshot(recent=12)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -181,17 +188,30 @@ async function api(url, options = {}) {
   return await res.json();
 }
 
+const KINDS = new Set(['question', 'task', 'context', 'irrelevant']);
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// Transcript text and speaker names are untrusted: only ever set via textContent.
 function renderItem(item) {
-  const kind = item.classification.kind;
-  return `
-    <div class="item">
-      <div class="meta">
-        <span>${item.timestamp} · ${item.speaker}</span>
-        <span class="badge ${kind}">${kind}</span>
-      </div>
-      <div>${item.text}</div>
-      <div class="meta" style="margin-top:8px; display:block;">${item.classification.reason} · confidence ${item.classification.confidence.toFixed(2)}</div>
-    </div>`;
+  const c = item.classification || {};
+  const kind = KINDS.has(c.kind) ? c.kind : 'context';
+  const root = el('div', 'item');
+  const meta = el('div', 'meta');
+  meta.append(el('span', '', `${item.timestamp} · ${item.speaker}`));
+  meta.append(el('span', `badge ${kind}`, String(c.kind)));
+  root.append(meta);
+  root.append(el('div', '', item.text));
+  const detail = el('div', 'meta', `${c.reason} · confidence ${Number(c.confidence).toFixed(2)}`);
+  detail.style.marginTop = '8px';
+  detail.style.display = 'block';
+  root.append(detail);
+  return root;
 }
 
 async function refreshState() {
@@ -199,7 +219,7 @@ async function refreshState() {
   document.getElementById('last-question').textContent = data.last_question || '—';
   document.getElementById('last-task').textContent = data.last_task || '—';
   document.getElementById('count').textContent = `${data.count} Einträge`;
-  document.getElementById('recent').innerHTML = data.recent.slice().reverse().map(renderItem).join('');
+  document.getElementById('recent').replaceChildren(...data.recent.slice().reverse().map(renderItem));
 }
 
 async function refreshAnswer() {
@@ -243,10 +263,14 @@ async function uploadWav() {
   const formData = new FormData();
   formData.append('file', input.files[0]);
   formData.append('speaker', 'upload');
-  document.getElementById('status').textContent = 'Transkribiere...';
-  const res = await fetch('/api/upload-wav', { method: 'POST', body: formData });
-  const data = await res.json();
-  document.getElementById('status').textContent = data.message || 'Fertig.';
+  const status = document.getElementById('status');
+  status.textContent = 'Transkribiere...';
+  try {
+    const data = await api('/api/upload-wav', { method: 'POST', body: formData });
+    status.textContent = data.message || 'Fertig.';
+  } catch (err) {
+    status.textContent = `Upload fehlgeschlagen: ${err.message || err}`;
+  }
   await refreshState();
 }
 
@@ -291,13 +315,20 @@ def api_ask(payload: Dict[str, str]) -> Dict[str, Any]:
 
 
 @app.post("/api/upload-wav")
-async def api_upload_wav(file: UploadFile = File(...), speaker: str = Form("upload")) -> Dict[str, Any]:
+async def api_upload_wav(file: UploadFile = File(...), speaker: str = Form("upload")) -> Any:
     suffix = Path(file.filename or "upload.wav").suffix or ".wav"
-    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-        tmp.write(await file.read())
-        temp_path = Path(tmp.name)
+    fd, name = tempfile.mkstemp(suffix=suffix, prefix="copilot_upload_")
+    temp_path = Path(name)
     try:
-        texts: List[str] = copilot.process_wav_file(str(temp_path), speaker=speaker)
+        size = 0
+        with os.fdopen(fd, "wb") as tmp:
+            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    return JSONResponse(status_code=413, content={"error": "upload too large"})
+                tmp.write(chunk)
+        # Transcription is CPU-heavy; keep it off the event loop.
+        texts: List[str] = await run_in_threadpool(copilot.process_wav_file, str(temp_path), speaker)
     finally:
         temp_path.unlink(missing_ok=True)
     return {"ok": True, "segments": texts, "message": f"{len(texts)} Segment(e) verarbeitet."}
@@ -305,7 +336,8 @@ async def api_upload_wav(file: UploadFile = File(...), speaker: str = Form("uplo
 
 @app.get("/api/export-log")
 def api_export_log() -> Dict[str, Any]:
-    return {"entries": copilot.log}
+    with copilot.lock:
+        return {"entries": list(copilot.log)}
 
 
 def build_parser() -> Any:
@@ -317,8 +349,23 @@ def build_parser() -> Any:
     return parser
 
 
+def is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
 if __name__ == "__main__":
     import uvicorn
 
     args = build_parser().parse_args()
+    if not is_loopback(args.host):
+        raise SystemExit(
+            f"Refusing to bind to {args.host}: the dashboard has no authentication and exposes the "
+            "full transcript. Bind to 127.0.0.1 and use an SSH tunnel (ssh -L 8877:127.0.0.1:8877 host) "
+            "for remote access."
+        )
     uvicorn.run(app, host=args.host, port=args.port)

@@ -55,3 +55,34 @@ def test_task_for_someone_else_is_not_mine():
     state.ingest(Utterance("Sarah", "Alex, schick mir bitte das Angebot."))
     state.ingest(Utterance("Sarah", "Nico, kannst du das morgen schicken?"))
     assert state.last_task_for_me.utterance.text == "Alex, schick mir bitte das Angebot."
+
+
+@pytest.mark.parametrize(
+    "text, kind, directed",
+    [
+        # could you explain == can you explain (info-seeking, not a task)
+        ("Alex, could you explain the discrepancy?", "question", True),
+        # request opener before a comma is not an addressee
+        ("Can you, by Friday, send the offer?", "task", True),
+        ("Kannst du, wenn es geht, das Angebot schicken?", "task", True),
+        # question cue inside an embedded clause does not override the command
+        ("Alex, schick mir bitte deine Antwort auf die Frage: Was meinst du damit?", "task", True),
+        # first-person statement using an imperative spelling is not a command
+        ("Alex, ich mach das bitte selbst.", "context", True),
+        # a later imperative after a conjunction still counts
+        ("Leon, prüf bitte noch den Vertrag und mach ein Follow-up.", "task", False),
+    ],
+)
+def test_audit_regressions(text, kind, directed):
+    c = classify_utterance(text, NAMES)
+    assert (c.kind, c.directed_to_me) == (kind, directed), c.reason
+
+
+def test_name_in_list_is_not_direct_address():
+    state = LiveCopilotState(my_names=NAMES)
+    state.ingest(Utterance("Sarah", "Alex, schick mir bitte das Angebot."))
+    c = state.ingest(Utterance("Sarah", "Check the records for Sarah, Alex, and Tom."))
+    assert not c.directed_to_me
+    assert not classify_utterance("Invite Sarah, Tom, Alex.", NAMES).directed_to_me
+    assert classify_utterance("Kannst du, Alex, das machen?", NAMES).directed_to_me
+    assert state.last_task_for_me.utterance.text == "Alex, schick mir bitte das Angebot."

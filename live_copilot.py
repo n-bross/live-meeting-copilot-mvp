@@ -45,11 +45,8 @@ POLITENESS_PATTERNS = [
 QUESTION_PATTERNS = [
     r"\bweißt du\b",
     r"\bweisst du\b",
-    r"\bkannst du (mir )?sagen\b",
-    r"\bkannst du (mir )?erklären\b",
-    r"\bcan you tell\b",
-    r"\bcould you tell\b",
-    r"\bcan you explain\b",
+    r"\b(?:kannst|könntest|koenntest) du (mir )?(?:sagen|erklären|erklaeren)\b",
+    r"\b(?:can|could) you (?:tell|explain)\b",
     r"\bdo you know\b",
     r"\bwas meinst du\b",
 ]
@@ -64,6 +61,19 @@ NON_ADDRESSEE_OPENERS = {
     "super", "perfekt", "klar", "stimmt", "schau", "hör", "hoer", "look",
     "listen", "thanks", "sure", "alright", "anyway", "jedenfalls", "egal",
 }
+
+# Conjunctions that continue a comma-separated list ("Sarah, Alex, and Tom").
+LIST_CONJUNCTIONS = {"and", "und", "or", "oder", "sowie"}
+
+# Words that open a request or question rather than name an addressee ("Can you, ...").
+REQUEST_OPENER_WORDS = {"kannst", "könntest", "koenntest", "würdest", "wuerdest"}
+
+# What may directly precede a non-leading imperative: a clause boundary or a
+# conjunction, optionally followed by adverbs such as "bitte"/"dann".
+IMPERATIVE_CLAUSE_START = (
+    r"(?:^|[,;:.!?]|\b(?:und|and|oder|or|dann|then|aber|but))"
+    r"(?:\s*\b(?:bitte|please|dann|then|noch|mal|auch|also)\b)*\s*$"
+)
 
 IRRELEVANT_PATTERNS = [
     r"^hm+$",
@@ -157,6 +167,10 @@ def _leading_addressee(text: str) -> Optional[str]:
     word = m.group(1)
     if normalize(word) in NON_ADDRESSEE_OPENERS:
         return None
+    # "Can you, by Friday, ..." / "Kannst du, ..." open a request, not a vocative.
+    opener_words = set(normalize(word).split())
+    if opener_words & (QUESTION_WORDS | REQUEST_OPENER_WORDS | set(SECOND_PERSON_WORDS)):
+        return None
     return word
 
 
@@ -177,13 +191,40 @@ def resolve_directed_to_me(text: str, norm: str, names: List[str]) -> bool:
         if addressee[0].isupper():
             return False
 
-    for name in names:
-        # Vocative later in the sentence: "kannst du das machen, Alex?"
-        if re.search(rf",\s*{re.escape(name)}\s*(?:[,.!?]|$)", norm):
-            return True
+    if any(_has_later_vocative(norm, name) for name in names):
+        return True
 
     # Without an explicit addressee, second-person phrasing is the best signal.
     return any(re.search(rf"\b{word}\b", norm) for word in SECOND_PERSON_WORDS)
+
+
+def _has_later_vocative(norm: str, name: str) -> bool:
+    """Vocative after a comma ("kannst du das machen, Alex?"), not a list entry.
+
+    In "Check the records for Sarah, Alex, and Tom." Alex is only mentioned.
+    """
+    segments = [seg.strip() for seg in re.sub(r"[.!?\s]+$", "", norm).split(",")]
+    for i in range(1, len(segments)):
+        if segments[i] != name:
+            continue
+        prev_seg = segments[i - 1]
+        next_seg = segments[i + 1] if i + 1 < len(segments) else None
+        # A one-word item before us (not the sentence opener) means a list: "Sarah, Tom, Alex".
+        if i - 1 > 0 and len(prev_seg.split()) == 1:
+            continue
+        if next_seg is not None:
+            next_words = next_seg.split()
+            if next_words and next_words[0] in LIST_CONJUNCTIONS:
+                continue
+            if len(next_words) == 1 and next_words[0] not in NON_ADDRESSEE_OPENERS:
+                continue
+        return True
+    return False
+
+
+def _main_clause(norm: str) -> str:
+    """Text before an embedded quote or colon ("... auf die Frage: Was meinst du?")."""
+    return re.split(r"[:\"„“«»]", norm, maxsplit=1)[0]
 
 
 def classify_utterance(text: str, my_names: List[str]) -> Classification:
@@ -222,8 +263,9 @@ def classify_utterance(text: str, my_names: List[str]) -> Classification:
 
 def detect_question(norm: str) -> Tuple[float, str, bool]:
     """Return (score, reason, info_seeking). ``norm`` has any leading addressee removed."""
+    main = _main_clause(norm)
     for pattern in QUESTION_PATTERNS:
-        if re.search(pattern, norm):
+        if re.search(pattern, main):
             return 0.9, f"matched question pattern '{pattern}'", True
 
     first = re.sub(r"\W+$", "", norm.split()[0]) if norm else ""
@@ -250,12 +292,20 @@ def detect_task(norm: str, addressed: bool = False) -> Tuple[float, str]:
     # "Bitte schick ..." still starts with the imperative.
     lead = re.match(r"^(?:(?:bitte|please)\b[\s,]*)?", norm).end()
 
+    def is_command(kind: str, start: int) -> bool:
+        # A non-leading imperative spelling only counts at a clause start
+        # ("..., und mach ein Follow-up"), not as a verb in a statement
+        # ("ich mach das bitte selbst").
+        if kind != "imperative" or start == lead:
+            return True
+        return bool(re.search(IMPERATIVE_CLAUSE_START, norm[:start]))
+
     for kind, patterns, weight in (
         ("imperative", IMPERATIVE_PATTERNS, 0.6),
         ("request", REQUEST_PATTERNS, 0.6),
     ):
         for pattern in patterns:
-            m = re.search(pattern, norm)
+            m = next((m for m in re.finditer(pattern, norm) if is_command(kind, m.start())), None)
             if not m:
                 continue
             bonus = weight if score == 0 else 0.15

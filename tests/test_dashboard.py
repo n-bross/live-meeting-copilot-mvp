@@ -1,8 +1,10 @@
 """Dashboard tests with Whisper and audio stubbed out (no model download needed)."""
+import io
 import sys
 import threading
 import time
 import types
+import wave
 from pathlib import Path
 
 import pytest
@@ -32,7 +34,17 @@ import phase3_dashboard  # noqa: E402
 @pytest.fixture()
 def client():
     phase3_dashboard.copilot.log.clear()
-    return TestClient(phase3_dashboard.app, base_url="http://127.0.0.1")
+    return TestClient(phase3_dashboard.app, base_url="http://127.0.0.1", headers={"X-Copilot-Request": "1"})
+
+
+def make_wav(frames: int = 160) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * frames)
+    return buf.getvalue()
 
 
 def test_rejects_non_local_host_header(client):
@@ -41,8 +53,10 @@ def test_rejects_non_local_host_header(client):
 
 def test_is_loopback():
     assert phase3_dashboard.is_loopback("127.0.0.1")
-    assert phase3_dashboard.is_loopback("::1")
     assert phase3_dashboard.is_loopback("localhost")
+    # Not accepted by the Host allowlist, so not offered as bind addresses.
+    assert not phase3_dashboard.is_loopback("::1")
+    assert not phase3_dashboard.is_loopback("127.0.0.2")
     assert not phase3_dashboard.is_loopback("0.0.0.0")
     assert not phase3_dashboard.is_loopback("192.168.1.10")
 
@@ -59,7 +73,7 @@ def test_upload_cleans_up_and_does_not_block_loop(client, monkeypatch, tmp_path)
 
     def upload():
         result["r"] = client.post(
-            "/api/upload-wav", files={"file": ("a.wav", b"RIFF0000", "audio/wav")}, data={"speaker": "u"}
+            "/api/upload-wav", files={"file": ("a.wav", make_wav(), "audio/wav")}, data={"speaker": "u"}
         )
 
     t = threading.Thread(target=upload)
@@ -75,9 +89,10 @@ def test_upload_cleans_up_and_does_not_block_loop(client, monkeypatch, tmp_path)
 
 def test_upload_size_limit(client, monkeypatch, tmp_path):
     monkeypatch.setattr(phase3_dashboard.tempfile, "tempdir", str(tmp_path))
-    monkeypatch.setattr(phase3_dashboard, "MAX_UPLOAD_BYTES", 10)
-    r = client.post("/api/upload-wav", files={"file": ("a.wav", b"x" * 100, "audio/wav")})
+    monkeypatch.setattr(phase3_dashboard, "MAX_UPLOAD_BYTES", 100)
+    r = client.post("/api/upload-wav", files={"file": ("a.wav", make_wav(500), "audio/wav")})
     assert r.status_code == 413
+    assert list(tmp_path.iterdir()) == []
     assert list(tmp_path.iterdir()) == []
 
 
@@ -102,3 +117,71 @@ def test_chunk_seconds_validation():
         with pytest.raises((argparse.ArgumentTypeError, ValueError)):
             p2.chunk_seconds_arg(bad)
     assert p2.chunk_seconds_arg("2.5") == 2.5
+
+
+def test_post_without_csrf_header_is_rejected(tmp_path, monkeypatch):
+    monkeypatch.setattr(phase3_dashboard.tempfile, "tempdir", str(tmp_path))
+    bare = TestClient(phase3_dashboard.app, base_url="http://127.0.0.1")
+    before = len(phase3_dashboard.copilot.log)
+    r = bare.post("/api/upload-wav", files={"file": ("a.wav", make_wav(), "audio/wav")})
+    assert r.status_code == 403
+    assert len(phase3_dashboard.copilot.log) == before
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_cross_origin_post_is_rejected(client):
+    r = client.post("/api/inject", json={"text": "x"}, headers={"Origin": "https://evil.example"})
+    assert r.status_code == 403
+    ok = client.post("/api/inject", json={"text": "Hallo zusammen hier"}, headers={"Origin": "http://127.0.0.1"})
+    assert ok.status_code == 200
+
+
+def test_request_body_limit_applies_before_multipart_parsing(client, monkeypatch):
+    monkeypatch.setattr(phase3_dashboard, "MAX_UPLOAD_BYTES", 10)
+    monkeypatch.setattr(phase3_dashboard, "MULTIPART_OVERHEAD_BYTES", 10)
+    parsed = []
+    monkeypatch.setattr(phase3_dashboard, "save_wav_upload", lambda *a: parsed.append(a))
+    r = client.post("/api/upload-wav", files={"file": ("a.wav", b"x" * 1000, "audio/wav")})
+    assert r.status_code == 413
+    assert parsed == []
+
+    def chunked():
+        for _ in range(10):
+            yield b"x" * 100
+
+    r = client.post(
+        "/api/upload-wav",
+        content=chunked(),
+        headers={"Content-Type": "multipart/form-data; boundary=b"},
+    )
+    assert r.status_code == 413
+    assert parsed == []
+
+
+@pytest.mark.parametrize("body", [b"", b"not a wav at all", b"RIFF0000"])
+def test_invalid_wav_returns_400(client, monkeypatch, tmp_path, body):
+    monkeypatch.setattr(phase3_dashboard.tempfile, "tempdir", str(tmp_path))
+    r = client.post("/api/upload-wav", files={"file": ("../evil.exe", body, "audio/wav")})
+    assert r.status_code == 400
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_undecodable_wav_returns_422(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(phase3_dashboard.tempfile, "tempdir", str(tmp_path))
+
+    def broken(*a, **k):
+        raise ValueError("Invalid data found when processing input")
+
+    monkeypatch.setattr(phase3_dashboard.copilot, "process_wav_file", broken)
+    r = client.post("/api/upload-wav", files={"file": ("a.wav", make_wav(), "audio/wav")})
+    assert r.status_code == 422
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_snapshot_recent_zero_and_negative():
+    phase3_dashboard.copilot.log.clear()
+    phase3_dashboard.copilot.process_text("Hallo zusammen hier", speaker="x")
+    assert phase3_dashboard.copilot.snapshot(recent=0)["recent"] == []
+    assert len(phase3_dashboard.copilot.snapshot(recent=1)["recent"]) == 1
+    with pytest.raises(ValueError):
+        phase3_dashboard.copilot.snapshot(recent=-1)

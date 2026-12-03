@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import importlib.util
-import ipaddress
+import json
 import os
 import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, BinaryIO, Dict, List
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, File, Form, UploadFile
 from fastapi.concurrency import run_in_threadpool
@@ -29,11 +30,96 @@ LiveMeetingCopilot = module.LiveMeetingCopilot
 # The dashboard has no authentication, so it is local-only: bind to loopback
 # (enforced in __main__) and reject requests whose Host header is not local,
 # which also blocks DNS-rebinding attacks from web pages in the browser.
-LOCAL_HOSTS = ["127.0.0.1", "localhost", "::1", "[::1]"]
+# IPv6 is not offered: TrustedHostMiddleware cannot match "[::1]:port" Host headers.
+LOCAL_HOSTS = ["127.0.0.1", "localhost"]
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+# Multipart framing and form fields on top of the file itself.
+MULTIPART_OVERHEAD_BYTES = 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
+# State-changing requests must carry this header. A cross-origin page cannot
+# add a custom header without a CORS preflight, which this app never grants.
+CSRF_HEADER = "x-copilot-request"
+
+
+class _BodyTooLarge(Exception):
+    pass
+
+
+def _json_response_messages(status: int, error: str) -> List[Dict[str, Any]]:
+    body = json.dumps({"error": error}).encode()
+    return [
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [(b"content-type", b"application/json"), (b"content-length", str(len(body)).encode())],
+        },
+        {"type": "http.response.body", "body": body},
+    ]
+
+
+class RequestGuardMiddleware:
+    """Rejects cross-site POSTs and caps the request body while it is received.
+
+    The cap runs before FastAPI parses (and spools to disk) a multipart body, so
+    an oversized upload is cut off instead of being stored and then rejected.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope["method"] in ("GET", "HEAD", "OPTIONS"):
+            await self.app(scope, receive, send)
+            return
+
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
+
+        async def reject(status: int, error: str) -> None:
+            for message in _json_response_messages(status, error):
+                await send(message)
+
+        origin = headers.get("origin")
+        if headers.get(CSRF_HEADER) != "1" or (origin is not None and urlsplit(origin).netloc != headers.get("host")):
+            await reject(403, "cross-site request rejected")
+            return
+
+        limit = MAX_UPLOAD_BYTES + MULTIPART_OVERHEAD_BYTES
+        declared = headers.get("content-length")
+        if declared is not None and (not declared.isdigit() or int(declared) > limit):
+            await reject(413, "upload too large")
+            return
+
+        received = 0
+        exceeded = False
+        response_started = False
+
+        async def limited_receive() -> Dict[str, Any]:
+            nonlocal received, exceeded
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > limit:
+                    exceeded = True
+                    raise _BodyTooLarge()
+            return message
+
+        async def guarded_send(message: Dict[str, Any]) -> None:
+            nonlocal response_started
+            if exceeded:
+                return  # drop whatever error the app produced; we answer 413
+            response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, guarded_send)
+        except _BodyTooLarge:
+            pass
+        if exceeded and not response_started:
+            await reject(413, "upload too large")
+
 
 app = FastAPI(title="Live Meeting Copilot Dashboard")
+app.add_middleware(RequestGuardMiddleware)
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=LOCAL_HOSTS)
 copilot = LiveMeetingCopilot(my_names=["alex", "team"], model_name="small", language="de")
 
@@ -183,7 +269,8 @@ def index() -> str:
 
 <script>
 async function api(url, options = {}) {
-  const res = await fetch(url, options);
+  const headers = Object.assign({'X-Copilot-Request': '1'}, options.headers || {});
+  const res = await fetch(url, Object.assign({}, options, {headers}));
   if (!res.ok) throw new Error(await res.text());
   return await res.json();
 }
@@ -314,21 +401,43 @@ def api_ask(payload: Dict[str, str]) -> Dict[str, Any]:
     return {"result": copilot.state.search_custom(prompt)}
 
 
+class UploadRejected(Exception):
+    def __init__(self, status: int, error: str) -> None:
+        super().__init__(error)
+        self.status = status
+        self.error = error
+
+
+def save_wav_upload(src: BinaryIO, fd: int) -> None:
+    """Copy an upload to ``fd`` (bounded) and check it is a RIFF/WAVE file. Blocking."""
+    header = src.read(12)
+    if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WAVE":
+        os.close(fd)
+        raise UploadRejected(400, "not a WAV file")
+    size = len(header)
+    with os.fdopen(fd, "wb") as tmp:
+        tmp.write(header)
+        while chunk := src.read(UPLOAD_CHUNK_BYTES):
+            size += len(chunk)
+            if size > MAX_UPLOAD_BYTES:
+                raise UploadRejected(413, "upload too large")
+            tmp.write(chunk)
+
+
 @app.post("/api/upload-wav")
 async def api_upload_wav(file: UploadFile = File(...), speaker: str = Form("upload")) -> Any:
-    suffix = Path(file.filename or "upload.wav").suffix or ".wav"
-    fd, name = tempfile.mkstemp(suffix=suffix, prefix="copilot_upload_")
+    # Fixed suffix: the client filename is never used on disk.
+    fd, name = tempfile.mkstemp(suffix=".wav", prefix="copilot_upload_")
     temp_path = Path(name)
     try:
-        size = 0
-        with os.fdopen(fd, "wb") as tmp:
-            while chunk := await file.read(UPLOAD_CHUNK_BYTES):
-                size += len(chunk)
-                if size > MAX_UPLOAD_BYTES:
-                    return JSONResponse(status_code=413, content={"error": "upload too large"})
-                tmp.write(chunk)
-        # Transcription is CPU-heavy; keep it off the event loop.
-        texts: List[str] = await run_in_threadpool(copilot.process_wav_file, str(temp_path), speaker)
+        # Disk copy and transcription both block; keep them off the event loop.
+        await run_in_threadpool(save_wav_upload, file.file, fd)
+        try:
+            texts: List[str] = await run_in_threadpool(copilot.process_wav_file, str(temp_path), speaker)
+        except ValueError as exc:  # corrupt audio (PyAV's InvalidDataError is a ValueError)
+            raise UploadRejected(422, f"could not decode WAV: {exc}") from exc
+    except UploadRejected as exc:
+        return JSONResponse(status_code=exc.status, content={"error": exc.error})
     finally:
         temp_path.unlink(missing_ok=True)
     return {"ok": True, "segments": texts, "message": f"{len(texts)} Segment(e) verarbeitet."}
@@ -350,12 +459,8 @@ def build_parser() -> Any:
 
 
 def is_loopback(host: str) -> bool:
-    if host == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.strip("[]")).is_loopback
-    except ValueError:
-        return False
+    """Only bind addresses whose Host header the TrustedHostMiddleware accepts."""
+    return host in LOCAL_HOSTS
 
 
 if __name__ == "__main__":
@@ -365,7 +470,7 @@ if __name__ == "__main__":
     if not is_loopback(args.host):
         raise SystemExit(
             f"Refusing to bind to {args.host}: the dashboard has no authentication and exposes the "
-            "full transcript. Bind to 127.0.0.1 and use an SSH tunnel (ssh -L 8877:127.0.0.1:8877 host) "
+            f"full transcript. Supported hosts: {', '.join(LOCAL_HOSTS)}. Bind to 127.0.0.1 and use an SSH tunnel (ssh -L 8877:127.0.0.1:8877 host) "
             "for remote access."
         )
     uvicorn.run(app, host=args.host, port=args.port)

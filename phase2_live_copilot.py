@@ -39,6 +39,8 @@ except Exception:
     pynput_keyboard = None
 
 MAX_QUEUED_CHUNKS = 8
+SAMPLERATE = 16000
+MAX_CHUNK_SECONDS = 300.0
 
 
 class WhisperTranscriber:
@@ -67,7 +69,7 @@ class WhisperTranscriber:
 
 
 class AudioRecorder:
-    def __init__(self, samplerate: int = 16000, channels: int = 1, chunk_seconds: float = 4.0) -> None:
+    def __init__(self, samplerate: int = SAMPLERATE, channels: int = 1, chunk_seconds: float = 4.0) -> None:
         self.samplerate = samplerate
         self.channels = channels
         self.chunk_seconds = chunk_seconds
@@ -162,11 +164,13 @@ class LiveMeetingCopilot:
 
     def snapshot(self, recent: int = 12) -> Dict[str, Any]:
         """Consistent view of question/task/log, taken under the ingest lock."""
+        if recent < 0:
+            raise ValueError("recent must be >= 0")
         with self.lock:
             return {
                 "last_question": self.state.answer_last_question(),
                 "last_task": self.state.show_last_task_for_me(),
-                "recent": list(self.log[-recent:]),
+                "recent": list(self.log[-recent:]) if recent else [],
                 "count": len(self.log),
             }
 
@@ -185,38 +189,40 @@ def write_temp_wav(samples: np.ndarray, samplerate: int) -> str:
         pcm = pcm[:, None]
 
     fd, path = tempfile.mkstemp(suffix=".wav", prefix="copilot_chunk_")
-    os.close(fd)
-    with wave.open(path, "wb") as wf:
-        wf.setnchannels(pcm.shape[1])
-        wf.setsampwidth(2)
-        wf.setframerate(samplerate)
-        wf.writeframes(pcm.tobytes())
+    try:
+        with os.fdopen(fd, "wb") as fh, wave.open(fh, "wb") as wf:
+            wf.setnchannels(pcm.shape[1])
+            wf.setsampwidth(2)
+            wf.setframerate(samplerate)
+            wf.writeframes(pcm.tobytes())
+    except BaseException:
+        # The caller never sees this path, so remove the partial file here.
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
     return path
 
 
 def start_hotkeys(copilot: LiveMeetingCopilot) -> Optional[object]:
-    if pynput_keyboard is None or not os.environ.get("DISPLAY"):
+    # Only the X11 backend (Linux) needs DISPLAY; macOS and Windows do not.
+    x11_without_display = sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+    if pynput_keyboard is None or x11_without_display:
         print("[hotkeys] global hotkeys unavailable; using stdin commands")
         return None
 
-    current_keys = set()
-
-    def on_press(key):
-        current_keys.add(key)
-        cmd = pynput_keyboard.Key.cmd
-        shift = pynput_keyboard.Key.shift
-        if cmd in current_keys and shift in current_keys:
-            if hasattr(key, "char") and key.char:
-                if key.char.lower() == "a":
-                    print(copilot.state.answer_last_question() or "LAST_QUESTION: none")
-                elif key.char.lower() == "t":
-                    print(copilot.state.show_last_task_for_me() or "LAST_TASK_FOR_ME: none")
-
-    def on_release(key):
-        current_keys.discard(key)
-
-    listener = pynput_keyboard.Listener(on_press=on_press, on_release=on_release)
-    listener.start()
+    # GlobalHotKeys canonicalizes keys, so left and right Cmd/Shift both work.
+    hotkeys = {
+        "<cmd>+<shift>+a": lambda: print(copilot.state.answer_last_question() or "LAST_QUESTION: none"),
+        "<cmd>+<shift>+t": lambda: print(copilot.state.show_last_task_for_me() or "LAST_TASK_FOR_ME: none"),
+    }
+    try:
+        listener = pynput_keyboard.GlobalHotKeys(hotkeys)
+        listener.start()
+    except Exception as exc:
+        print(f"[hotkeys] global hotkeys unavailable ({exc!r}); using stdin commands")
+        return None
     print("[hotkeys] Cmd+Shift+A => last question, Cmd+Shift+T => last task")
     return listener
 
@@ -262,7 +268,10 @@ def run_live_mode(args: argparse.Namespace) -> int:
                 print(f"[worker] chunk failed, skipping: {exc!r}", file=sys.stderr)
             finally:
                 if wav_path is not None:
-                    Path(wav_path).unlink(missing_ok=True)
+                    try:
+                        Path(wav_path).unlink(missing_ok=True)
+                    except OSError as exc:  # must not kill the only worker
+                        print(f"[worker] could not remove {wav_path}: {exc!r}", file=sys.stderr)
 
     thread = threading.Thread(target=worker, daemon=True)
     thread.start()
@@ -286,21 +295,31 @@ def run_live_mode(args: argparse.Namespace) -> int:
             elif command:
                 print("Unknown command. Use /answer /task /ask <prompt> /inject <text> /quit")
     finally:
-        recorder.stop()
-        stop_event.set()
-        # Let the worker finish its current chunk so its temp WAV gets removed.
-        thread.join()
-        if hotkey_listener is not None:
-            hotkey_listener.stop()
-        if args.log_json:
-            copilot.write_log(args.log_json)
+        try:
+            recorder.stop()
+        finally:
+            # A device error on stop must not lose the transcript.
+            stop_event.set()
+            # Let the worker finish its current chunk so its temp WAV gets removed.
+            thread.join()
+            try:
+                if hotkey_listener is not None:
+                    hotkey_listener.stop()
+            finally:
+                if args.log_json:
+                    copilot.write_log(args.log_json)
     return 0
 
 
 def chunk_seconds_arg(value: str) -> float:
-    seconds = float(value)
-    if not math.isfinite(seconds) or int(16000 * seconds) < 1:
-        raise argparse.ArgumentTypeError("must be a finite positive duration (at least one audio frame)")
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {value!r}") from None
+    if not math.isfinite(seconds) or not 0 < seconds <= MAX_CHUNK_SECONDS or int(SAMPLERATE * seconds) < 1:
+        raise argparse.ArgumentTypeError(
+            f"must be a positive duration of at most {MAX_CHUNK_SECONDS:g} seconds (at least one audio frame)"
+        )
     return seconds
 
 
